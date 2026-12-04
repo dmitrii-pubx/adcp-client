@@ -271,7 +271,6 @@ export class GovernanceMiddleware {
     let currentParams = structuredClone(params);
     let iteration = 0;
     let consultationContext: string | undefined;
-    let legacyGovernanceContext = config.governanceContext;
     let proposedCommitmentOverride: import('../governance').GovernanceCommitment | undefined;
     let proposalOverride: CheckGovernanceRequest['proposal'] | undefined;
     let purchaseTypeOverride: CheckGovernanceRequest['purchase_type'] | undefined;
@@ -307,13 +306,13 @@ export class GovernanceMiddleware {
             runtimeAttestations: runtimeAttestationsOverride ?? details.runtimeAttestations,
             invoiceRecipient: invoiceRecipientOverride ?? details.invoiceRecipient,
           })
-        : ({
+        : {
             plan_id: config.planId,
             caller: config.callerUrl ?? '',
+            target_agent: targetAgent.agent_uri,
             tool,
             payload: structuredClone(currentParams),
-            ...(legacyGovernanceContext !== undefined ? { governance_context: legacyGovernanceContext } : {}),
-          } as CheckGovernanceRequest);
+          };
 
       debugLogs.push({
         type: 'governance_check',
@@ -355,8 +354,8 @@ export class GovernanceMiddleware {
           throw new Error('Approved governance intent did not return a signed governance_context');
         }
         if (!modernEnforcement) {
-          if (checkResult.governanceContext) config.governanceContext = checkResult.governanceContext;
-          return { result: checkResult, params: currentParams };
+          if (!checkResult.governanceContext) return { result: checkResult, params: currentParams };
+          config.governanceContext = checkResult.governanceContext;
         }
         return {
           result: checkResult,
@@ -432,10 +431,7 @@ export class GovernanceMiddleware {
         for (const condition of checkResult.conditions) {
           setAtPath(currentParams, condition.field, condition.requiredValue);
         }
-        if (checkResult.governanceContext) {
-          legacyGovernanceContext = checkResult.governanceContext;
-          config.governanceContext = checkResult.governanceContext;
-        }
+        if (checkResult.governanceContext) config.governanceContext = checkResult.governanceContext;
       }
 
       checkResult.conditionsApplied = true;
