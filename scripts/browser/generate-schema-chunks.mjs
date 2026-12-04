@@ -1,0 +1,132 @@
+// Turns dist/lib/schemas-data/<release> into one JS module per protocol area, imported lazily by initAdcpBrowser.
+import fs from 'node:fs';
+import path from 'node:path';
+
+const RELEASE = '3.2';
+const ROOT = path.resolve(import.meta.dirname, '../..');
+const DATA = path.join(ROOT, 'dist/lib/schemas-data', RELEASE);
+const OUT = path.join(ROOT, 'src/lib/browser/generated');
+const EXTRA_BASE_FILES = {
+  'v2/projection/aao-reference-formats.json': 'test/lib/v2-projection-fixtures/aao-reference-formats.json',
+};
+// Directories with no runtime role in an in-process agent.
+const SKIP_DIRS = new Set(['mcp', 'compliance']);
+// Areas that ship as their own chunk; every other directory is part of the base chunk.
+const PROTOCOLS = [
+  'media-buy',
+  'governance',
+  'creative',
+  'signals',
+  'brand',
+  'sponsored-intelligence',
+  'property',
+  'content-standards',
+  'collection',
+  'account',
+  'trusted-match',
+  'a2ui',
+  'aao',
+];
+
+if (!fs.existsSync(DATA)) throw new Error(`Missing ${DATA}: run scripts/copy-schemas-to-dist.ts first`);
+
+function walk(dir) {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
+    const full = path.join(dir, entry.name);
+    return entry.isDirectory() ? walk(full) : entry.name.endsWith('.json') ? [full] : [];
+  });
+}
+
+const REF_PREFIX = /^https:\/\/adcontextprotocol\.org\/schemas\/[^/]+\//;
+const key = rel => `schemas-data/${RELEASE}/${rel}`;
+
+// bundled/ duplicates the tree with refs inlined; skipped dirs ship only when something refs them.
+const schemas = new Map();
+for (const file of walk(DATA)) {
+  const rel = path.relative(DATA, file).split(path.sep).join('/');
+  if (!rel.startsWith('bundled/')) schemas.set(rel, JSON.parse(fs.readFileSync(file, 'utf8')));
+}
+// Catalogs list every schema; following their refs would pull every area into base.
+const CATALOGS = new Set(['index.json', 'manifest.json']);
+const isRoot = rel => !SKIP_DIRS.has(rel.split('/')[0]);
+
+function refsOf(node, out = new Set()) {
+  if (Array.isArray(node)) node.forEach(n => refsOf(n, out));
+  else if (node && typeof node === 'object') {
+    for (const [k, v] of Object.entries(node)) {
+      if (k === '$ref' && typeof v === 'string' && REF_PREFIX.test(v)) out.add(v.replace(REF_PREFIX, '').split('#')[0]);
+      else refsOf(v, out);
+    }
+  }
+  return out;
+}
+
+// A chunk carries its own area plus every schema its refs reach, so it validates without other areas loaded.
+function closure(roots) {
+  const seen = new Set();
+  const stack = [...roots];
+  while (stack.length) {
+    const rel = stack.pop();
+    if (seen.has(rel)) continue;
+    const schema = schemas.get(rel);
+    if (!schema) throw new Error(`Unresolved $ref target ${rel}`);
+    seen.add(rel);
+    if (!CATALOGS.has(rel)) stack.push(...refsOf(schema));
+  }
+  return seen;
+}
+
+// Annotations validation never reads; `title` stays because the loader keys on it.
+const ANNOTATIONS = new Set(['description', 'examples', '$comment']);
+const KEYED_MAPS = new Set(['properties', 'patternProperties', 'definitions', '$defs', 'dependencies']);
+function stripAnnotations(node, keysAreNames = false) {
+  if (Array.isArray(node)) return node.map(n => stripAnnotations(n));
+  if (!node || typeof node !== 'object') return node;
+  const out = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (!keysAreNames && ANNOTATIONS.has(k) && (typeof v === 'string' || k === 'examples')) continue;
+    out[k] = stripAnnotations(v, !keysAreNames && KEYED_MAPS.has(k));
+  }
+  return out;
+}
+const isData = rel => CATALOGS.has(rel) || rel.startsWith('registries/');
+const shipped = rel => (isData(rel) ? schemas.get(rel) : stripAnnotations(schemas.get(rel)));
+
+const areaOf = rel => (PROTOCOLS.includes(rel.split('/')[0]) ? rel.split('/')[0] : 'base');
+const baseFiles = closure([...schemas.keys()].filter(rel => isRoot(rel) && areaOf(rel) === 'base'));
+const chunks = new Map([['base', {}], ...PROTOCOLS.map(p => [p, {}])]);
+for (const rel of baseFiles) chunks.get('base')[key(rel)] = shipped(rel);
+for (const area of PROTOCOLS) {
+  for (const rel of closure([...schemas.keys()].filter(r => areaOf(r) === area))) {
+    if (!baseFiles.has(rel)) chunks.get(area)[key(rel)] = shipped(rel);
+  }
+}
+for (const [target, source] of Object.entries(EXTRA_BASE_FILES)) {
+  chunks.get('base')[target] = JSON.parse(fs.readFileSync(path.join(ROOT, source), 'utf8'));
+}
+
+fs.rmSync(OUT, { recursive: true, force: true });
+fs.mkdirSync(path.join(OUT, 'schemas'), { recursive: true });
+for (const [name, files] of chunks) {
+  fs.writeFileSync(path.join(OUT, 'schemas', `${name}.js`), `export default ${JSON.stringify(files)};\n`);
+  fs.writeFileSync(
+    path.join(OUT, 'schemas', `${name}.d.ts`),
+    'declare const files: Readonly<Record<string, unknown>>;\nexport default files;\n'
+  );
+}
+const loader = name => `() => import('./schemas/${name}.js')`;
+fs.writeFileSync(
+  path.join(OUT, 'schema-chunks.ts'),
+  `// Generated by scripts/browser/generate-schema-chunks.mjs\n` +
+    `export const BASE_CHUNK = ${loader('base')};\n\n` +
+    `export const SCHEMA_PROTOCOLS = [${PROTOCOLS.map(p => `'${p}'`).join(', ')}] as const;\n\n` +
+    `export type SchemaProtocol = (typeof SCHEMA_PROTOCOLS)[number];\n\n` +
+    `export const PROTOCOL_CHUNKS: Record<SchemaProtocol, () => Promise<{ default: Readonly<Record<string, unknown>> }>> = {\n` +
+    `${PROTOCOLS.map(p => `  '${p}': ${loader(p)},`).join('\n')}\n};\n`
+);
+for (const [name, files] of chunks) {
+  const bytes = fs.statSync(path.join(OUT, 'schemas', `${name}.js`)).size;
+  console.log(
+    `${name.padEnd(24)} ${String(Object.keys(files).length).padStart(5)} files ${(bytes / 1024).toFixed(0).padStart(7)} KiB`
+  );
+}
